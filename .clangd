@@ -1,0 +1,7 @@
+CompileFlags:
+  Add:
+    - -std=c++17
+    - -xcuda
+    - --cuda-path=/usr/local/cuda-13.4
+    - -I/usr/local/cuda-13.4/targets/x86_64-linux/include
+    - -I/usr/local/cuda-13.4/targets/x86_64-linux/include/cccl
