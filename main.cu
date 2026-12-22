@@ -4,7 +4,9 @@
 #include "thrust/iterator/transform_iterator.h"
 #include "thrust/random/uniform_int_distribution.h"
 #include "thrust/random/uniform_real_distribution.h"
+#include <__clang_cuda_runtime_wrapper.h>
 #include <cstddef>
+#include <cstdlib>
 #include <cuda/iterator>
 #include <iostream>
 #include <thrust/device_vector.h>
@@ -24,6 +26,10 @@ namespace params {
     constexpr double P_SELECT = 0.5;
     constexpr double P_WIN = 0.75;
     constexpr double P_CROSS = 0.5;
+    constexpr double P_MUTATE = 0.1;
+    constexpr double MUTATION_VALUE = 0.1;
+    constexpr unsigned int SEED = 23;
+    constexpr size_t T_MAX = 100;
 }; // namespace params
 
 template <typename T>
@@ -35,9 +41,10 @@ using host_v = thrust::host_vector<T>;
 struct random_generator {
     double min_gen_value;
     double max_gen_value;
+    unsigned int seed;
 
     __device__ double operator()(size_t index) const {
-        thrust::default_random_engine rng;
+        thrust::default_random_engine rng(seed);
         thrust::uniform_real_distribution<double> dist(min_gen_value, max_gen_value);
 
         rng.discard(index);
@@ -66,7 +73,7 @@ struct tournament_selection {
     size_t gen_size;
     double p_select;
     double p_win;
-    unsigned int seed = 24;
+    unsigned int seed;
 
     __device__ void operator()(size_t i) const {
         size_t a = indices[2 * i];
@@ -110,7 +117,7 @@ struct point_crossover {
     const size_t* indices;
     size_t gen_size;
     double p_cross;
-    unsigned int seed = 32;
+    unsigned int seed;
 
     __device__ void operator()(size_t i) const {
         size_t a = indices[2 * i];
@@ -131,6 +138,34 @@ struct point_crossover {
     }
 };
 
+struct mutate_gen {
+    double p_mutation;
+    double mutation_value;
+    double min_gen_value;
+    double max_gen_value;
+    unsigned int seed;
+
+    __device__ double operator()(double gen, size_t index) const {
+        thrust::default_random_engine rng(seed);
+        thrust::uniform_real_distribution r_mutate(0.0, 1.0);
+
+        rng.discard(2 * index);
+
+        if (r_mutate(rng) >= p_mutation)
+            return gen;
+
+        gen += mutation_value * (2.0 * r_mutate(rng) - 1.0);
+
+        if (gen < min_gen_value) {
+            gen = min_gen_value;
+        } else if (gen > max_gen_value) {
+            gen = max_gen_value;
+        }
+
+        return gen;
+    }
+};
+
 void print_matrix(const host_v<double>& matrix) {
     for (int i = 0; i < params::POPULATION_SIZE; ++i) {
         for (int j = 0; j < params::GEN_SIZE; ++j) {
@@ -140,11 +175,11 @@ void print_matrix(const host_v<double>& matrix) {
     }
 }
 
-void generate_population(device_v<double>& population) {
+void generate_population(device_v<double>& population, unsigned int seed) {
     auto start = thrust::make_counting_iterator<size_t>(0);
 
     thrust::transform(start, start + population.size(), population.begin(),
-                      random_generator{params::MIN_GEN_VALUE, params::MAX_GEN_VALUE});
+                      random_generator{params::MIN_GEN_VALUE, params::MAX_GEN_VALUE, seed});
 }
 
 void calculate_fitness(const device_v<double>& population, device_v<double>& fitness) {
@@ -161,41 +196,55 @@ void shuffle_population(device_v<size_t>& indices, thrust::default_random_engine
     thrust::shuffle(indices.begin(), indices.end(), rng);
 }
 
-void tournament(device_v<double>& population, device_v<double>& fitness, const device_v<size_t>& indices) {
+void tournament(device_v<double>& population, device_v<double>& fitness, const device_v<size_t>& indices,
+                unsigned int seed) {
     auto start = thrust::make_counting_iterator<size_t>(0);
 
     thrust::for_each(thrust::device, start, start + indices.size() / 2,
-                     tournament_selection{
-                         thrust::raw_pointer_cast(population.data()), thrust::raw_pointer_cast(fitness.data()),
-                         thrust::raw_pointer_cast(indices.data()), params::GEN_SIZE, params::P_SELECT, params::P_WIN});
+                     tournament_selection{thrust::raw_pointer_cast(population.data()),
+                                          thrust::raw_pointer_cast(fitness.data()),
+                                          thrust::raw_pointer_cast(indices.data()), params::GEN_SIZE, params::P_SELECT,
+                                          params::P_WIN, seed});
 }
 
-void crossover(device_v<double>& population, const device_v<size_t>& indices) {
+void crossover(device_v<double>& population, const device_v<size_t>& indices, unsigned int seed) {
     auto start = thrust::make_counting_iterator<size_t>(0);
 
     thrust::for_each(thrust::device, start, start + indices.size() / 2,
                      point_crossover{thrust::raw_pointer_cast(population.data()),
-                                     thrust::raw_pointer_cast(indices.data()), params::GEN_SIZE, params::P_CROSS});
+                                     thrust::raw_pointer_cast(indices.data()), params::GEN_SIZE, params::P_CROSS,
+                                     seed});
+}
+
+void mutation(device_v<double>& population, unsigned int seed) {
+    auto start = thrust::make_counting_iterator<size_t>(0);
+
+    thrust::transform(
+        population.begin(), population.end(), start, population.begin(),
+        mutate_gen{params::P_MUTATE, params::MUTATION_VALUE, params::MIN_GEN_VALUE, params::MAX_GEN_VALUE, seed});
 }
 
 int main() {
     device_v<double> population(params::POPULATION_SIZE * params::GEN_SIZE);
     device_v<size_t> indices(params::POPULATION_SIZE);
     device_v<double> fitness(params::POPULATION_SIZE);
+    // device_v<double> best(params::T_MAX);
+    // device_v<double> average(params::T_MAX);
 
-    generate_population(population);
+    thrust::default_random_engine rng(params::SEED);
+
+    generate_population(population, rng());
     calculate_fitness(population, fitness);
 
-    thrust::default_random_engine rng;
+    for (size_t t = 0; t < params::T_MAX; ++t) {
+        shuffle_population(indices, rng);
+        tournament(population, fitness, indices, rng());
 
-    shuffle_population(indices, rng);
+        shuffle_population(indices, rng);
+        crossover(population, indices, rng());
 
-    tournament(population, fitness, indices);
-    shuffle_population(indices, rng);
+        mutation(population, rng());
 
-    crossover(population, indices);
-
-    host_v<double> h_population = population;
-
-    print_matrix(h_population);
+        calculate_fitness(population, fitness);
+    }
 }
